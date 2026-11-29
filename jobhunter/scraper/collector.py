@@ -1,8 +1,10 @@
-"""Job scrapers and the collection pipeline.
+"""Job scraper adapters.
 
 HTTP plumbing lives in :mod:`jobhunter.scraper.http`, quality filters in
-:mod:`jobhunter.scraper.quality`, and normalization helpers in
-:mod:`jobhunter.scraper.normalize`; the names imported below are re-exported
+:mod:`jobhunter.scraper.quality`, normalization helpers in
+:mod:`jobhunter.scraper.normalize`, HTML result-page parsers in
+:mod:`jobhunter.scraper.html_parsers`, and the fallback collection pipeline in
+:mod:`jobhunter.scraper.pipeline`; the names imported below are re-exported
 (via ``__all__``) so existing ``from jobhunter.scraper.collector import ...``
 callers keep working unchanged.
 """
@@ -18,7 +20,7 @@ from collections.abc import Iterable
 from typing import Any
 from urllib.parse import urlparse
 
-import requests
+import requests  # noqa: F401  (kept: tests monkeypatch collector.requests.get/head)
 from bs4 import BeautifulSoup
 from jobspy import scrape_jobs
 
@@ -33,11 +35,21 @@ from jobhunter.config.settings import (
     JOBSPY_SITES,
     LEVER_BOARDS,
 )
-from jobhunter.textutils import bs4_text, days_since
+from jobhunter.textutils import bs4_text
 
+from .html_parsers import parse_generic_html, parse_indeed_html, parse_linkedin_html
 from .http import DEFAULT_HEADERS, _request_get, _request_post
 from .normalize import MAX_DESCRIPTION_CHARS, canonical_job_url, normalize_job
 from .normalize import jobspy_text as _jobspy_text
+from .pipeline import (
+    AGGREGATOR_SOURCES,
+    FIRST_PARTY_SOURCES,
+    build_example_jobs,
+    collect_jobs_from_urls,
+    filter_stale_jobs,
+    freshen_jobs,
+    verify_live_listings,
+)
 from .quality import (
     MIN_DESCRIPTION_LENGTH,
     SHADY_COMPANY_NAME_TERMS,
@@ -50,7 +62,9 @@ from .quality import (
 )
 
 __all__ = [
+    "AGGREGATOR_SOURCES",
     "DEFAULT_HEADERS",
+    "FIRST_PARTY_SOURCES",
     "MAX_DESCRIPTION_CHARS",
     "MIN_DESCRIPTION_LENGTH",
     "SHADY_COMPANY_NAME_TERMS",
@@ -58,12 +72,20 @@ __all__ = [
     "_normalize_for_filter",
     "_request_get",
     "_request_post",
+    "build_example_jobs",
     "canonical_job_url",
+    "collect_jobs_from_urls",
     "filter_relevant_jobs",
+    "filter_stale_jobs",
+    "freshen_jobs",
     "is_excluded_title",
     "is_likely_tiny_startup",
     "is_shady_posting",
     "normalize_job",
+    "parse_generic_html",
+    "parse_indeed_html",
+    "parse_linkedin_html",
+    "verify_live_listings",
 ]
 
 
@@ -528,112 +550,131 @@ GREENHOUSE_COMPANIES: list[tuple[str, str]] = list(GREENHOUSE_BOARDS)
 LEVER_COMPANIES: list[tuple[str, str]] = list(LEVER_BOARDS)
 
 
-class GreenhouseScraper(BaseScraper):
+class CompanyBoardScraper(BaseScraper):
+    """Template for ATS boards exposing one public JSON endpoint per company.
+
+    Subclasses declare the URL template, the board's label, and how to turn one
+    API item into a job dict; ``scrape`` owns the per-company request loop, error
+    isolation (one dead board never sinks the rest), and normalization.
+    """
+
+    source_name: str = ""
+    api_template: str = ""
+
+    def __init__(
+        self,
+        companies: list[tuple[str, str]] | None = None,
+        timeout: int = 20,
+    ):
+        self.companies = companies if companies is not None else self.default_companies
+        self.timeout = timeout
+
+    @property
+    def default_companies(self) -> list[tuple[str, str]]:
+        return []
+
+    def scrape(self) -> list[dict[str, Any]]:
+        jobs: list[dict[str, Any]] = []
+        for display_name, token in self.companies:
+            try:
+                url = self.api_template.format(token=token)
+                response = _request_get(url, timeout=self.timeout)
+                payload = response.json()
+            except Exception:
+                LOGGER.exception(
+                    "%s request failed for board %s.",
+                    self.source_name.capitalize(),
+                    display_name,
+                )
+                continue
+
+            for item in self._iter_items(payload):
+                title = (item.get(self.title_key) or "").strip()
+                job_url = (item.get(self.url_key) or "").strip()
+                if not title or not job_url:
+                    continue
+                jobs.append(normalize_job(self._to_job(item, title, job_url, display_name)))
+        return jobs
+
+    title_key: str = "title"
+    url_key: str = "url"
+
+    def _iter_items(self, payload: Any) -> Iterable[dict[str, Any]]:
+        return payload.get("jobs", []) if isinstance(payload, dict) else []
+
+    def _to_job(
+        self, item: dict[str, Any], title: str, job_url: str, display_name: str
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+
+class GreenhouseScraper(CompanyBoardScraper):
     """Scraper adapter for Greenhouse's public, unauthenticated Job Board API —
     pulls postings directly from a company's own careers page/ATS rather than a
     third-party aggregator. One request per company, no login or API key needed."""
 
-    def __init__(
-        self,
-        companies: list[tuple[str, str]] | None = None,
-        timeout: int = 20,
-    ):
-        self.companies = companies if companies is not None else GREENHOUSE_COMPANIES
-        self.timeout = timeout
+    source_name = "greenhouse"
+    api_template = GREENHOUSE_API_TEMPLATE
+    title_key = "title"
+    url_key = "absolute_url"
 
-    def scrape(self) -> list[dict[str, Any]]:
-        jobs: list[dict[str, Any]] = []
-        for display_name, token in self.companies:
-            try:
-                url = GREENHOUSE_API_TEMPLATE.format(token=token)
-                response = _request_get(url, timeout=self.timeout)
-                payload = response.json()
-            except Exception:
-                LOGGER.exception("Greenhouse request failed for board %s.", display_name)
-                continue
+    @property
+    def default_companies(self) -> list[tuple[str, str]]:
+        return GREENHOUSE_COMPANIES
 
-            for item in payload.get("jobs", []):
-                title = (item.get("title") or "").strip()
-                job_url = (item.get("absolute_url") or "").strip()
-                if not title or not job_url:
-                    continue
-
-                location = ((item.get("location") or {}).get("name") or "Unknown").strip()
-                description = bs4_text(item.get("content"))
-                is_remote = "remote" in location.lower()
-
-                jobs.append(
-                    normalize_job(
-                        {
-                            "title": title,
-                            "company": display_name,
-                            "location": location or "Unknown",
-                            "remote_status": "Remote" if is_remote else "On-site",
-                            "salary": "Not disclosed",
-                            "description": description,
-                            "posting_date": (item.get("updated_at") or "Unknown")[:10],
-                            "url": job_url,
-                            "source": "greenhouse",
-                        }
-                    )
-                )
-        return jobs
+    def _to_job(
+        self, item: dict[str, Any], title: str, job_url: str, display_name: str
+    ) -> dict[str, Any]:
+        location = ((item.get("location") or {}).get("name") or "Unknown").strip()
+        is_remote = "remote" in location.lower()
+        return {
+            "title": title,
+            "company": display_name,
+            "location": location or "Unknown",
+            "remote_status": "Remote" if is_remote else "On-site",
+            "salary": "Not disclosed",
+            "description": bs4_text(item.get("content")),
+            "posting_date": (item.get("updated_at") or "Unknown")[:10],
+            "url": job_url,
+            "source": self.source_name,
+        }
 
 
-class LeverScraper(BaseScraper):
+class LeverScraper(CompanyBoardScraper):
     """Scraper adapter for Lever's public, unauthenticated postings API — same idea
     as GreenhouseScraper but for companies whose careers page runs on Lever."""
 
-    def __init__(
-        self,
-        companies: list[tuple[str, str]] | None = None,
-        timeout: int = 20,
-    ):
-        self.companies = companies if companies is not None else LEVER_COMPANIES
-        self.timeout = timeout
+    source_name = "lever"
+    api_template = LEVER_API_TEMPLATE
+    title_key = "text"
+    url_key = "hostedUrl"
 
-    def scrape(self) -> list[dict[str, Any]]:
-        jobs: list[dict[str, Any]] = []
-        for display_name, token in self.companies:
-            try:
-                url = LEVER_API_TEMPLATE.format(token=token)
-                response = _request_get(url, timeout=self.timeout)
-                payload = response.json()
-            except Exception:
-                LOGGER.exception("Lever request failed for board %s.", display_name)
-                continue
+    @property
+    def default_companies(self) -> list[tuple[str, str]]:
+        return LEVER_COMPANIES
 
-            if not isinstance(payload, list):
-                continue
+    def _iter_items(self, payload: Any) -> Iterable[dict[str, Any]]:
+        return payload if isinstance(payload, list) else []
 
-            for item in payload:
-                title = (item.get("text") or "").strip()
-                job_url = (item.get("hostedUrl") or "").strip()
-                if not title or not job_url:
-                    continue
-
-                categories = item.get("categories") or {}
-                location = (categories.get("location") or "Unknown").strip()
-                workplace_type = (categories.get("workplaceType") or "").lower()
-                is_remote = workplace_type == "remote" or "remote" in location.lower()
-                description = bs4_text(item.get("descriptionPlain") or item.get("description") or "")
-
-                jobs.append(
-                    normalize_job(
-                        {
-                            "title": title,
-                            "company": display_name,
-                            "location": location or "Unknown",
-                            "remote_status": "Remote" if is_remote else "On-site",
-                            "salary": "Not disclosed",
-                            "description": description,
-                            "posting_date": "Unknown",
-                            "url": job_url,
-                            "source": "lever",
-                        }
-                    )
-                )
-        return jobs
+    def _to_job(
+        self, item: dict[str, Any], title: str, job_url: str, display_name: str
+    ) -> dict[str, Any]:
+        categories = item.get("categories") or {}
+        location = (categories.get("location") or "Unknown").strip()
+        workplace_type = (categories.get("workplaceType") or "").lower()
+        is_remote = workplace_type == "remote" or "remote" in location.lower()
+        description = bs4_text(item.get("descriptionPlain") or item.get("description") or "")
+        return {
+            "title": title,
+            "company": display_name,
+            "location": location or "Unknown",
+            "remote_status": "Remote" if is_remote else "On-site",
+            "salary": "Not disclosed",
+            "description": description,
+            "posting_date": "Unknown",
+            "url": job_url,
+            "source": self.source_name,
+        }
 
 
 class ScraperFactory:
@@ -715,275 +756,3 @@ def fetch_jobspy_jobs(
     ).scrape()
 
 
-def parse_linkedin_html(html: str) -> list[dict]:
-    soup = BeautifulSoup(html, "html.parser")
-    jobs = []
-    for card in soup.select("li.jobs-search-results__list-item") or soup.select(
-        "div.job-card-container"
-    ):
-        title = card.select_one("h3, .job-card-list__title, .base-search-card__title")
-        company = card.select_one(
-            "h4, .job-card-container__company-name, .base-search-card__subtitle"
-        )
-        location = card.select_one(".job-search-card__location, .base-search-card__metadata")
-        link = card.select_one("a")
-        if title:
-            jobs.append(
-                {
-                    "title": title.get_text(" ", strip=True),
-                    "company": company.get_text(" ", strip=True) if company else "Unknown",
-                    "location": location.get_text(" ", strip=True) if location else "Remote",
-                    "remote_status": "Hybrid/Remote"
-                    if "remote" in (location.get_text(" ", strip=True).lower() if location else "")
-                    else "On-site",
-                    "salary": "Not disclosed",
-                    "description": card.get_text(" ", strip=True)[:1500],
-                    "posting_date": "Unknown",
-                    "url": link.get("href") if link else "",
-                    "source": "linkedin",
-                }
-            )
-    return jobs
-
-
-def parse_indeed_html(html: str) -> list[dict]:
-    soup = BeautifulSoup(html, "html.parser")
-    jobs = []
-    for card in soup.select("div.jobsearch-SerpJobCard"):
-        title = card.select_one("h2.jobtitle a")
-        company = card.select_one("span.companyName")
-        location = card.select_one("div.companyLocation")
-        salary = card.select_one("div.salary-snippet-container")
-        link = card.select_one("h2.jobtitle a")
-        if title:
-            jobs.append(
-                {
-                    "title": title.get_text(" ", strip=True),
-                    "company": company.get_text(" ", strip=True) if company else "Unknown",
-                    "location": location.get_text(" ", strip=True) if location else "Montreal, QC",
-                    "remote_status": "Hybrid/Remote"
-                    if "remote" in (location.get_text(" ", strip=True).lower() if location else "")
-                    else "On-site",
-                    "salary": salary.get_text(" ", strip=True) if salary else "Not disclosed",
-                    "description": card.get_text(" ", strip=True)[:1500],
-                    "posting_date": "Unknown",
-                    "url": "https://ca.indeed.com" + link.get("href")
-                    if link and link.get("href", "").startswith("/")
-                    else (link.get("href") if link else ""),
-                    "source": "indeed",
-                }
-            )
-    return jobs
-
-
-def parse_generic_html(html: str, source: str) -> list[dict]:
-    """Ignore pages that cannot be parsed into individual job listings."""
-    return []
-
-
-AGGREGATOR_SOURCES = frozenset(
-    {
-        "adzuna",
-        "arbeitnow",
-        "glassdoor",
-        "google",
-        "indeed",
-        "jobicy",
-        "jobspy",
-        "jooble",
-        "linkedin",
-        "remotive",
-        "rss",
-        "themuse",
-        "zip_recruiter",
-    }
-)
-FIRST_PARTY_SOURCES = frozenset(
-    {
-        "ashby",
-        "company-career-page",
-        "greenhouse",
-        "lever",
-        "recruitee",
-        "smartrecruiters",
-        "workable",
-        "workday",
-    }
-)
-
-
-def filter_stale_jobs(
-    jobs: Iterable[dict[str, Any]],
-    *,
-    max_age_days: int | None = None,
-) -> list[dict[str, Any]]:
-    """Remove aggregated postings older than the configured recency window."""
-    limit = (
-        int(_setting("MAX_JOB_AGE_DAYS", 14))
-        if max_age_days is None
-        else max(0, int(max_age_days))
-    )
-    kept: list[dict[str, Any]] = []
-    for job in jobs:
-        source = str(job.get("source") or "").lower().split(":")[0]
-        if source not in AGGREGATOR_SOURCES:
-            kept.append(job)
-            continue
-        age = days_since(str(job.get("posting_date") or ""))
-        if age is not None and age > limit:
-            continue
-        kept.append(job)
-    return kept
-
-
-def verify_live_listings(
-    jobs: Iterable[dict[str, Any]],
-    *,
-    timeout: float | None = None,
-    max_checks: int | None = None,
-) -> list[dict[str, Any]]:
-    """Drop listings with explicit HTTP 404/410 responses.
-
-    403, 429, timeouts and anti-bot pages remain unverified but are kept: a blocked
-    listing cannot be proven stale, and false negatives are safer than hiding a real job.
-    """
-    if not bool(_setting("VERIFY_LISTING_URLS", True)):
-        return list(jobs)
-
-    request_timeout = (
-        float(_setting("LISTING_URL_TIMEOUT_SECONDS", 8))
-        if timeout is None
-        else timeout
-    )
-    check_limit = (
-        int(_setting("MAX_LISTING_URL_CHECKS", 40))
-        if max_checks is None
-        else max(0, int(max_checks))
-    )
-    kept: list[dict[str, Any]] = []
-    checks = 0
-    headers = dict(DEFAULT_HEADERS)
-    for job in jobs:
-        url = str(job.get("url") or "").strip()
-        source = str(job.get("source") or "").lower().split(":")[0]
-        if (
-            not url
-            or source in FIRST_PARTY_SOURCES
-            or source not in AGGREGATOR_SOURCES
-            or checks >= check_limit
-        ):
-            kept.append(job)
-            continue
-
-        checks += 1
-        try:
-            response = requests.head(
-                url,
-                headers=headers,
-                allow_redirects=True,
-                timeout=request_timeout,
-            )
-            if response.status_code in {405, 501}:
-                response = requests.get(
-                    url,
-                    headers=headers,
-                    allow_redirects=True,
-                    timeout=request_timeout,
-                    stream=True,
-                )
-            if response.status_code in {404, 410}:
-                continue
-        except (requests.ConnectionError, requests.Timeout):
-            pass
-        except requests.RequestException:
-            pass
-        kept.append(job)
-
-    return kept
-
-
-def freshen_jobs(jobs: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    recency_filtered = filter_stale_jobs(jobs)
-    return verify_live_listings(recency_filtered)
-
-
-def collect_jobs_from_urls(urls: Iterable[str]) -> list[dict]:
-    jobs = []
-    for url in urls:
-        if not url:
-            continue
-        hostname = urlparse(url).netloc.lower()
-        try:
-            html = fetch_job_page(url)
-            parsed = None
-            if "linkedin" in hostname:
-                parsed = parse_linkedin_html(html)
-            elif "indeed" in hostname:
-                parsed = parse_indeed_html(html)
-            else:
-                parsed = parse_generic_html(html, hostname)
-            jobs.extend(normalize_job(job) for job in parsed)
-        except Exception:
-            LOGGER.exception("Fallback page collection failed for host %s.", hostname)
-            continue
-    return jobs
-
-
-def build_example_jobs() -> list[dict]:
-    return [
-        {
-            "title": "Junior Python Developer",
-            "company": "Nuvei",
-            "location": "Montreal, QC",
-            "remote_status": "Hybrid",
-            "salary": "$70,000 - $85,000 CAD/yr",
-            "description": "Junior Python developer role building automation scripts, internal tooling, and REST APIs. Great fit for a new grad with Python and SQL experience.",
-            "posting_date": "2026-08-30",
-            "url": "https://example.com/job/pydev",
-            "source": "demo",
-        },
-        {
-            "title": "Machine Learning Engineer I",
-            "company": "Lightspeed",
-            "location": "Montreal, QC",
-            "remote_status": "Hybrid",
-            "salary": "$75,000 - $95,000 CAD/yr",
-            "description": "Entry-level machine learning engineer supporting model training pipelines, data preprocessing with pandas/numpy, and Python automation for the ML platform team.",
-            "posting_date": "2026-08-30",
-            "url": "https://example.com/job/mle1",
-            "source": "demo",
-        },
-        {
-            "title": "Business Systems Analyst",
-            "company": "Bank of Montreal",
-            "location": "Montreal, QC",
-            "remote_status": "Hybrid",
-            "salary": "$95,000 - $115,000 CAD/yr",
-            "description": "Business systems analyst role involving requirements gathering, process improvement, stakeholder communication, Excel, SQL, and backlog management.",
-            "posting_date": "2026-08-29",
-            "url": "https://example.com/job/bsa",
-            "source": "demo",
-        },
-        {
-            "title": "IT Business Analyst",
-            "company": "Bell Canada",
-            "location": "Montreal, QC",
-            "remote_status": "Hybrid",
-            "salary": "$90,000 - $110,000 CAD/yr",
-            "description": "IT business analyst supporting digital transformation, Jira, Confluence, requirement documentation, and business process mapping.",
-            "posting_date": "2026-08-28",
-            "url": "https://example.com/job/itba",
-            "source": "demo",
-        },
-        {
-            "title": "Senior Software Engineer",
-            "company": "A startup",
-            "location": "Montreal, QC",
-            "remote_status": "Remote",
-            "salary": "$120,000 - $150,000 CAD/yr",
-            "description": "Heavy software engineering role with strong Python back-end and system design responsibilities.",
-            "posting_date": "2026-08-27",
-            "url": "https://example.com/job/startup",
-            "source": "demo",
-        },
-    ]

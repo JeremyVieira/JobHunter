@@ -24,6 +24,7 @@
 - Internal: the repeated `job.to_dict() if isinstance(job, JobListing) else dict(job)` idiom in `filter.py`, `scoring/engine.py`, and `tracker/db.py` is now a single `models.as_job_dict()` helper.
 - Internal: remaining inline `BeautifulSoup(...).get_text(" ", strip=True)` description cleanups in `scraper/collector.py` now use the shared `textutils.bs4_text()`.
 - Internal: the near-identical `JobicyScraper`/`RemotiveScraper`/`ArbeitnowScraper` in `scraper/collector.py` now share one `JsonApiScraper` template-method base (request, required-field validation, and normalization loop live in one place); each subclass only declares its JSON keys and per-source quirks (salary, location, remote flag). `JobicyScraper` no longer swallows request errors, matching the other two sources; class names and the `collector` module API are unchanged, so tests pass as-is.
+- Internal: `scraper/collector.py` shrank from 857 to ~640 lines — the LinkedIn/Indeed/generic HTML parsers moved to `scraper/html_parsers.py` and the fallback pipeline (`filter_stale_jobs`, `verify_live_listings`, `freshen_jobs`, `collect_jobs_from_urls`, `build_example_jobs`, source-set constants) moved to `scraper/pipeline.py`, both re-exported from `collector` so no caller or test changes were needed. `GreenhouseScraper` and `LeverScraper` now share a `CompanyBoardScraper` template base (per-company request loop, error isolation, normalization) and differ only in URL template, item keys, and field mapping.
 
 ## 2.0.0 - 2026-11-11
 
