@@ -6,7 +6,7 @@ streamlit==1.54.0
 # Streamlit's tables need pyarrow. pyarrow 26 requires NumPy 2 but python-jobspy pins NumPy 1.26;
 # 23.0.1 is the tested version that works with NumPy 1.26 and has no known advisories.
 pyarrow==23.0.1
-python-dateutil==2.9.0.post0
+python-dateutil==4.0.0
 lxml==6.1.0
 # optional for resume export
 python-docx==1.2.0
