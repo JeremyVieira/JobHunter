@@ -7,7 +7,7 @@ streamlit==1.54.0
 # 23.0.1 is the tested version that works with NumPy 1.26 and has no known advisories.
 pyarrow==23.0.1
 python-dateutil==2.9.0.post0
-lxml==6.1.0
+lxml==6.2.0
 # optional for resume export
 python-docx==1.2.0
 reportlab==4.2.2
